@@ -31,35 +31,40 @@ def chunk_text(text, chunk_size=400, overlap=80):
     return chunks
 
 
-def get_embedding(text):
-    """Get embedding vector from Anthropic (via voyage model)."""
-    response = client.beta.messages.batches  # placeholder
-    # Use a simple TF-style embedding via the messages API as a fallback
-    # Real production: use voyage-3 via client.embeddings
-    # Here we use a deterministic hash-based mock so the app works without voyage access
-    import hashlib
-    vec = []
-    for i in range(256):
-        seed = hashlib.md5(f"{text[:200]}{i}".encode()).hexdigest()
-        vec.append(int(seed[:4], 16) / 65535.0 - 0.5)
-    norm = np.linalg.norm(vec)
-    return (np.array(vec) / norm).tolist() if norm > 0 else vec
+# Local sentence-embedding model (downloads ~90 MB on first run, then cached).
+# all-MiniLM-L6-v2 maps text to 384-dim vectors where similar meaning => nearby vectors.
+EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+_embed_model = None
+
+
+def get_embed_model():
+    global _embed_model
+    if _embed_model is None:
+        from sentence_transformers import SentenceTransformer
+        _embed_model = SentenceTransformer(EMBED_MODEL_NAME)
+    return _embed_model
+
+
+def get_embeddings(texts):
+    """Embed a list of texts; returns an (n, d) array of unit-length vectors."""
+    return get_embed_model().encode(
+        texts, batch_size=32, normalize_embeddings=True, convert_to_numpy=True
+    )
 
 
 def embed_chunks(chunks, source):
-    return [{"text": c, "embedding": get_embedding(c), "source": source} for c in chunks]
-
-
-def cosine_similarity(a, b):
-    a, b = np.array(a), np.array(b)
-    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9))
+    vectors = get_embeddings(chunks)
+    return [{"text": c, "embedding": v, "source": source} for c, v in zip(chunks, vectors)]
 
 
 def retrieve(query, store, top_k=4):
-    q_emb = get_embedding(query)
-    scored = [(cosine_similarity(q_emb, doc["embedding"]), doc) for doc in store]
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [doc for _, doc in scored[:top_k]]
+    """Return the top_k chunks most similar to the query (cosine similarity)."""
+    q_emb = get_embeddings([query])[0]
+    matrix = np.stack([doc["embedding"] for doc in store])
+    # Vectors are normalized, so the dot product is the cosine similarity.
+    scores = matrix @ q_emb
+    top = np.argsort(scores)[::-1][:top_k]
+    return [store[i] for i in top]
 
 
 def extract_pdf_text(file_obj):
